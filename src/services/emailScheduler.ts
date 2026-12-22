@@ -14,6 +14,7 @@ interface ScheduledMember {
 const DATA_DIR = path.join(process.cwd(), 'data');
 const MEMBERS_FILE = path.join(DATA_DIR, 'email_members.json');
 const ATHLETES_FILE = path.join(DATA_DIR, 'registered_athletes.json');
+const UNSUBSCRIBES_FILE = path.join(DATA_DIR, 'email_unsubscribes.json');
 const EMAIL_LOGS_FILE = path.join(DATA_DIR, 'email_dispatches.json');
 
 let morningJob: schedule.Job | null = null;
@@ -93,6 +94,38 @@ export function extractEmail(contact?: string): string | null {
   return match ? match[0].toLowerCase().trim() : null;
 }
 
+function loadUnsubscribedEmails(): Set<string> {
+  ensureDataDir();
+  if (!fs.existsSync(UNSUBSCRIBES_FILE)) return new Set();
+
+  try {
+    const parsed = JSON.parse(fs.readFileSync(UNSUBSCRIBES_FILE, 'utf-8'));
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(
+      parsed
+        .filter((email): email is string => typeof email === 'string')
+        .map((email) => email.toLowerCase().trim())
+        .filter(isStrictEmail)
+    );
+  } catch (err) {
+    console.error('Error reading unsubscribed emails file:', err);
+    return new Set();
+  }
+}
+
+function saveUnsubscribedEmails(emails: Set<string>): void {
+  ensureDataDir();
+  try {
+    fs.writeFileSync(
+      UNSUBSCRIBES_FILE,
+      JSON.stringify(Array.from(emails).sort(), null, 2),
+      'utf-8'
+    );
+  } catch (err) {
+    console.error('Error saving unsubscribed emails:', err);
+  }
+}
+
 function isStrictEmail(val?: string): boolean {
   if (!val) return false;
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(val.trim());
@@ -105,6 +138,7 @@ function isStrictEmail(val?: string): boolean {
 export function loadEmailMembers(): ScheduledMember[] {
   ensureDataDir();
   const membersMap = new Map<string, ScheduledMember>();
+  const unsubscribed = loadUnsubscribedEmails();
   let dirty = false;
 
   // 1. Read existing email_members.json
@@ -120,7 +154,18 @@ export function loadEmailMembers(): ScheduledMember[] {
             return;
           }
           if (normalized !== m.email) dirty = true;
-          membersMap.set(normalized, { ...m, email: normalized });
+          if (unsubscribed.has(normalized)) {
+            dirty = true;
+            return;
+          }
+          if (membersMap.has(normalized)) dirty = true;
+          membersMap.set(normalized, {
+            ...m,
+            email: normalized,
+            subscribedToDaily: typeof m.subscribedToDaily === 'boolean'
+              ? m.subscribedToDaily
+              : true,
+          });
         });
       }
     } catch (e) {
@@ -136,7 +181,9 @@ export function loadEmailMembers(): ScheduledMember[] {
       if (Array.isArray(athletes)) {
         athletes.forEach((ath: any) => {
           const email = extractEmail(ath.contact);
-          if (email && isStrictEmail(email) && !membersMap.has(email)) {
+          if (!email || !isStrictEmail(email) || unsubscribed.has(email)) return;
+
+          if (!membersMap.has(email)) {
             membersMap.set(email, {
               id: ath.id || `ath_${Date.now()}`,
               name: ath.name || 'Simeon Fitness Member',
@@ -145,6 +192,17 @@ export function loadEmailMembers(): ScheduledMember[] {
               joinedAt: ath.joinedAt || new Date().toISOString(),
             });
             dirty = true;
+          } else {
+            const existing = membersMap.get(email)!;
+            const synced = {
+              ...existing,
+              id: existing.id || ath.id || `ath_${Date.now()}`,
+              name: ath.name?.trim() || existing.name,
+            };
+            if (synced.id !== existing.id || synced.name !== existing.name) {
+              membersMap.set(email, synced);
+              dirty = true;
+            }
           }
         });
       }
@@ -163,7 +221,12 @@ export function loadEmailMembers(): ScheduledMember[] {
 
   coachEmails.forEach((cEmail) => {
     const normalized = cEmail.toLowerCase().trim().replace(/^["']|["']$/g, '');
-    if (isStrictEmail(normalized) && !normalized.includes('YOUR_') && !membersMap.has(normalized)) {
+    if (
+      isStrictEmail(normalized)
+      && !normalized.includes('YOUR_')
+      && !unsubscribed.has(normalized)
+      && !membersMap.has(normalized)
+    ) {
       membersMap.set(normalized, {
         id: `coach_${normalized.replace(/[^a-z0-9]/g, '_')}`,
         name: 'Coach Simeon',
@@ -210,6 +273,12 @@ export function addOrUpdateMember(
   if (!isStrictEmail(normalizedEmail)) {
     throw new Error('A valid email address is required.');
   }
+  if (subscribedToDaily) {
+    const unsubscribed = loadUnsubscribedEmails();
+    if (unsubscribed.delete(normalizedEmail)) {
+      saveUnsubscribedEmails(unsubscribed);
+    }
+  }
   const members = loadEmailMembers();
   const existingIndex = members.findIndex(
     (m) => m.id === memberId || m.email.toLowerCase().trim() === normalizedEmail
@@ -246,6 +315,11 @@ export function removeMember(email: string): boolean {
   members = members.filter((m) => m.email.toLowerCase().trim() !== normalizedEmail);
   if (members.length < originalLength) {
     saveEmailMembers(members);
+    const unsubscribed = loadUnsubscribedEmails();
+    if (!unsubscribed.has(normalizedEmail)) {
+      unsubscribed.add(normalizedEmail);
+      saveUnsubscribedEmails(unsubscribed);
+    }
     return true;
   }
   return false;

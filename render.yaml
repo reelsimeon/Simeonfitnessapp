@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: simeonfitnessapp-reelsimeon
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: APP_URL
+        value: https://simeonfitnessapp-reelsimeon.onrender.com
+      - key: GITHUB_REPO
+        value: reelsimeon/Simeonfitnessapp
